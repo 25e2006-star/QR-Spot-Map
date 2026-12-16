@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>QR-Spot-Map | QRコード＆位置情報マッピング</title>
+    <!-- Leaflet CSS (地図表示用) -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <!-- Tailwind CSS (デザイン用) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- html5-qrcode (カメラQR読み取り用) -->
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        #map { height: 280px; width: 100%; border-radius: 12px; z-index: 1; }
+        #reader { width: 100%; border-radius: 12px; overflow: hidden; background: #111827; min-height: 220px; }
+        #reader video { object-fit: cover !important; border-radius: 12px; }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-800 pb-12">
+
+    <!-- ヘッダー -->
+    <header class="bg-indigo-600 text-white p-4 shadow-md sticky top-0 z-50">
+        <div class="max-w-md mx-auto flex justify-between items-center">
+            <div class="flex items-center gap-2">
+                <span class="text-2xl">📍</span>
+                <div>
+                    <h1 class="font-bold text-lg leading-tight">QR-Spot-Map</h1>
+                    <p class="text-xs text-indigo-200">QRスキャン＆現在地記録アプリ</p>
+                </div>
+            </div>
+            <span id="gps-badge" class="text-xs bg-indigo-800 px-2.5 py-1 rounded-full">GPS待機中...</span>
+        </div>
+    </header>
+
+    <main class="max-w-md mx-auto p-4 space-y-5">
+
+        <!-- ステータスメッセージ表示エリア -->
+        <div id="alert-box" class="hidden p-3.5 rounded-xl text-sm font-medium shadow-sm transition-all"></div>
+
+        <!-- 1. カメラ・QRスキャンセクション -->
+        <section class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+            <div class="flex justify-between items-center mb-3">
+                <h2 class="font-bold text-base text-slate-700 flex items-center gap-1.5">
+                    <span>📷</span> 1. QRコード読み取り
+                </h2>
+                <button id="toggle-cam-btn" onclick="toggleCamera()" class="bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-bold px-4 py-2 rounded-lg shadow transition">
+                    カメラを起動
+                </button>
+            </div>
+
+            <!-- カメラ映像表示枠 -->
+            <div id="reader-wrapper" class="relative">
+                <div id="reader" class="flex items-center justify-center text-slate-400 text-xs p-4 text-center">
+                    「カメラを起動」ボタンを押して<br>QRコードを枠内に映してください
+                </div>
+            </div>
+
+            <!-- テスト用擬似スキャンボタン（カメラが使えない環境用） -->
+            <div class="mt-3 pt-3 border-t border-slate-100 flex justify-between items-center">
+                <span class="text-xs text-slate-400">テスト用機能:</span>
+                <button onclick="simulateScan()" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium px-3 py-1.5 rounded-lg transition">
+                    🧪 テストQRを擬似スキャン
+                </button>
+            </div>
+        </section>
+
+        <!-- 2. 地図表示セクション -->
+        <section class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+            <div class="flex justify-between items-center mb-3">
+                <h2 class="font-bold text-base text-slate-700 flex items-center gap-1.5">
+                    <span>🗺️</span> 2. マップ・現在地確認
+                </h2>
+                <button onclick="updateLocation(true)" class="text-xs bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold px-3 py-1.5 rounded-lg active:scale-95 transition">
+                    現在地を更新
+                </button>
+            </div>
+            <div id="map"></div>
+            <p id="coords-text" class="text-xs text-slate-500 mt-2 text-right">緯度: --- / 経度: ---</p>
+        </section>
+
+        <!-- 3. 登録済みスポット一覧 -->
+        <section class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+            <div class="flex justify-between items-center mb-3">
+                <h2 class="font-bold text-base text-slate-700 flex items-center gap-1.5">
+                    <span>📋</span> 3. 登録済みスポット (<span id="spot-count">0</span>件)
+                </h2>
+                <button onclick="clearSpots()" class="text-xs text-rose-500 hover:underline">履歴削除</button>
+            </div>
+            <ul id="spot-list" class="space-y-2.5 text-sm">
+                <li class="text-slate-400 text-xs text-center py-4">まだQRコードが登録されていません</li>
+            </ul>
+        </section>
+
+    </main>
+
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // --- 状態管理変数 ---
+        let map, currentMarker;
+        let currentLat = 34.6655; // デフォルト: 大阪難波付近
+        let currentLng = 135.5013;
+        let hasRealLocation = false;
+        let html5QrCode = null;
+        let isScanning = false;
+        let spots = JSON.parse(localStorage.getItem('qr_spots') || '[]');
+        let markersLayer = null;
+
+        // --- 初期化処理 ---
+        window.onload = () => {
+            initMap();
+            renderSpots();
+            updateLocation(false);
+        };
+
+        // --- 1. 地図の初期化 ---
+        function initMap() {
+            map = L.map('map').setView([currentLat, currentLng], 15);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; OpenStreetMap contributors'
+            }).addTo(map);
+            markersLayer = L.layerGroup().addTo(map);
+            updateCurrentMarker();
+        }
+
+        function updateCurrentMarker() {
+            if (currentMarker) map.removeLayer(currentMarker);
+            const icon = L.divIcon({
+                className: 'custom-div-icon',
+                html: `<div style="background-color:#2563eb;width:16px;height:16px;border-radius:50%;border:3px solid white;box-shadow:0 0 6px rgba(0,0,0,0.4);"></div>`,
+                iconSize: [16, 16],
+                iconAnchor: [8, 8]
+            });
+            currentMarker = L.marker([currentLat, currentLng], { icon }).addTo(map)
+                .bindPopup(hasRealLocation ? "あなたの現在地" : "初期位置（位置情報未取得）");
+        }
+
+        // --- 2. GPS位置情報取得（例外処理対応：タスク#8） ---
+        function updateLocation(showSuccessAlert = false) {
+            const badge = document.getElementById('gps-badge');
+            if (!navigator.geolocation) {
+                showAlert("お使いのブラウザは位置情報に対応していません。", "error");
+                badge.textContent = "GPS非対応";
+                return;
+            }
+
+            badge.textContent = "測位中...";
+            navigator.geolocation.getCurrentPosition(
+                (pos) => {
+                    currentLat = pos.coords.latitude;
+                    currentLng = pos.coords.longitude;
+                    hasRealLocation = true;
+                    badge.textContent = "GPS取得済";
+                    badge.className = "text-xs bg-emerald-600 px-2.5 py-1 rounded-full";
+                    document.getElementById('coords-text').textContent = 
+                        `緯度: ${currentLat.toFixed(5)} / 経度: ${currentLng.toFixed(5)}`;
+                    
+                    map.setView([currentLat, currentLng], 16);
+                    updateCurrentMarker();
+                    if (showSuccessAlert) showAlert("現在地を更新しました！", "success");
+                },
+                (err) => {
+                    badge.textContent = "GPS未許可";
+                    badge.className = "text-xs bg-amber-600 px-2.5 py-1 rounded-full";
+                    let msg = "位置情報の取得に失敗しました。";
+                    if (err.code === 1) msg = "位置情報の利用が許可されていません。ブラウザの設定を確認してください。";
+                    showAlert(msg, "warning");
+                },
+                { enableHighAccuracy: true, timeout: 10000 }
+            );
+        }
+
+        // --- 3. カメラ起動・QRスキャン（例外処理対応：タスク#8） ---
+        async function toggleCamera() {
+            const btn = document.getElementById('toggle-cam-btn');
+            const readerEl = document.getElementById('reader');
+
+            if (isScanning && html5QrCode) {
+                try {
+                    await html5QrCode.stop();
+                    isScanning = false;
+                    btn.textContent = "カメラを起動";
+                    btn.className = "bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-lg shadow transition";
+                    readerEl.innerHTML = '「カメラを起動」ボタンを押して<br>QRコードを枠内に映してください';
+                } catch (e) {
+                    console.error(e);
+                }
+                return;
+            }
+
+            // HTTPSチェック
+            if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+                showAlert("⚠️ カメラを起動するにはHTTPS環境（GitHub Pages等）で開く必要があります。", "error");
+                return;
+            }
+
+            readerEl.innerHTML = "";
+            html5QrCode = new Html5Qrcode("reader");
+            
+            try {
+                await html5QrCode.start(
+                    { facingMode: "environment" },
+                    { fps: 10, qrbox: { width: 220, height: 220 } },
+                    (decodedText) => {
+                        handleQrSuccess(decodedText);
+                    },
+                    (errorMessage) => {
+                        // スキャン中のフレームエラーは無視
+                    }
+                );
+                isScanning = true;
+                btn.textContent = "カメラを停止";
+                btn.className = "bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-4 py-2 rounded-lg shadow transition";
+            } catch (err) {
+                isScanning = false;
+                showAlert("カメラを起動できませんでした。カメラの許可設定、またはHTTPS接続を確認してください。", "error");
+                readerEl.innerHTML = 'カメラの起動に失敗しました';
+            }
+        }
+
+        // --- 4. QR読み取り成功時の処理（二重登録防止対応：タスク#8） ---
+        function handleQrSuccess(qrData) {
+            // 二重登録チェック
+            const isDuplicate = spots.some(s => s.code === qrData);
+            if (isDuplicate) {
+                showAlert(`⚠️ 「${qrData}」は既に登録済みです（二重登録防止）。`, "warning");
+                return;
+            }
+
+            const newSpot = {
+                id: Date.now(),
+                code: qrData,
+                lat: currentLat,
+                lng: currentLng,
+                time: new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
+            };
+
+            spots.unshift(newSpot);
+            localStorage.setItem('qr_spots', JSON.stringify(spots));
+            renderSpots();
+            showAlert(`✅ QRコード「${qrData}」を現在地に登録しました！`, "success");
+        }
+
+        // テスト用擬似スキャン
+        function simulateScan() {
+            const randomId = Math.floor(100 + Math.random() * 900);
+            handleQrSuccess(`SPOT-TEST-${randomId}`);
+        }
+
+        // --- 5. 一覧とピンの描画 ---
+        function renderSpots() {
+            const listEl = document.getElementById('spot-list');
+            const countEl = document.getElementById('spot-count');
+            countEl.textContent = spots.length;
+            markersLayer.clearLayers();
+
+            if (spots.length === 0) {
+                listEl.innerHTML = '<li class="text-slate-400 text-xs text-center py-4">まだQRコードが登録されていません</li>';
+                return;
+            }
+
+            listEl.innerHTML = '';
+            spots.forEach((spot, index) => {
+                // マップにピンを追加
+                L.marker([spot.lat, spot.lng]).addTo(markersLayer)
+                    .bindPopup(`<b>${spot.code}</b><br>登録時刻: ${spot.time}`);
+
+                // リストに追加
+                const li = document.createElement('li');
+                li.className = "p-3 bg-slate-50 rounded-xl border border-slate-200 flex justify-between items-center";
+                li.innerHTML = `
+                    <div>
+                        <p class="font-bold text-indigo-700 text-sm">${spot.code}</p>
+                        <p class="text-xs text-slate-500">緯度:${spot.lat.toFixed(4)}, 経度:${spot.lng.toFixed(4)} (${spot.time})</p>
+                    </div>
+                    <button onclick="focusSpot(${spot.lat}, ${spot.lng})" class="text-xs bg-white border border-slate-300 px-2.5 py-1 rounded-lg shadow-sm">
+                        地図で見る
+                    </button>
+                `;
+                listEl.appendChild(li);
+            });
+        }
+
+        function focusSpot(lat, lng) {
+            map.setView([lat, lng], 17);
+        }
+
+        function clearSpots() {
+            if (!confirm("登録したスポット履歴をすべて削除しますか？")) return;
+            spots = [];
+            localStorage.removeItem('qr_spots');
+            renderSpots();
+            showAlert("履歴を削除しました。", "success");
+        }
+
+        // --- アラート表示ヘルパー ---
+        function showAlert(message, type) {
+            const box = document.getElementById('alert-box');
+            box.textContent = message;
+            box.classList.remove('hidden', 'bg-emerald-100', 'text-emerald-800', 'bg-amber-100', 'text-amber-800', 'bg-rose-100', 'text-rose-800');
+            
+            if (type === 'success') box.classList.add('bg-emerald-100', 'text-emerald-800');
+            else if (type === 'warning') box.classList.add('bg-amber-100', 'text-amber-800');
+            else box.classList.add('bg-rose-100', 'text-rose-800');
+
+            box.classList.remove('hidden');
+            setTimeout(() => { box.classList.add('hidden'); }, 4500);
+        }
+    </script>
+</body>
+</html>
